@@ -1,38 +1,49 @@
-"""Test-set Dice of one checkpoint on the segmentation datasets, and subtype AUC with --cls.
-
-Inference protocol:
-  - same preprocessing as training (RAS, 1 mm spacing, CropForeground,
-    ScaleIntensityRange -10/140 HU, SpatialPad, NormalizeIntensity);
-  - sliding window 96^3, overlap 0.5, gaussian blending;
-  - Invertd then argmax: the Dice is computed in the ORIGINAL image space,
-    against the raw mask read with nibabel;
-  - MBH only: post-processing of postprocess_mbh.py (EDH/SDH relabelling, removal of
-    EDH, SAH or SDH when the class totals fewer than 25 voxels), as in the paper and for
-    every baseline; --no-postproc gives the raw Dice;
-  - PhysioNet (external test, INSTANCE head): masks coded 0/255, binarized (> 0);
-  - DiceHelper(include_background=False) on one-hot maps, NaN for a class absent
-    from the ground truth.
-
-Averaging: the score of a class is the mean over the volumes where it is PRESENT
-in the ground truth (NaN ignored); the column n_<class> gives this support.
-
-The model is rebuilt from the config.yaml of the run (next to the checkpoint), or from
---config; the weights must match it exactly.
-
-Printed scores follow Table 2 of the paper: EDH excluded, each dataset as mean ± std across
-its classes, Overall = mean ± std (ddof=1) of INSTANCE, In-house and MBH. PhysioNet is
-printed apart. The CSV keeps every class, EDH included.
-
-Classification (--cls), Table 3 of the paper: test cases with a case-level label, i.e.
-the classification cohort (healthy volumes included) and the annotated MBH-Seg volumes.
-Volume probability = max over a dense sliding window of 96^3 patches (predict.py).
-Mean AUC over IPH, IVH, SAH and SDH (mean ± std across subtypes, ddof=1); the CSV keeps
-'any' and EDH.
+"""Evaluate one checkpoint on the test sets: predicts every test volume, then scores it
+against its ground truth (segmentation Dice, Table 2; subtype AUC with --cls, Table 3).
 
 Usage:
-  python evaluate.py --ckpt path/to/best.ckpt [--config configs/final.yaml] \
-      [--name my_run] [--datasets mbh instance physionet] [--save-nifti] [--no-postproc] [--cls]
-  python evaluate.py --ckpt path/to/best.ckpt --cls --datasets      # AUC only
+  # paper evaluation: Dice on the 4 datasets + subtype AUC
+  python evaluate.py --ckpt path/to/best.ckpt --config configs/final.yaml --name my_run --cls
+
+  # Dice on MBH only, keeping the predicted masks
+  python evaluate.py --ckpt path/to/best.ckpt --datasets mbh --save-nifti
+
+  # AUC only (no segmentation dataset)
+  python evaluate.py --ckpt path/to/best.ckpt --cls --datasets
+
+Arguments:
+  --ckpt         checkpoint to evaluate (required).
+  --config       run config used to rebuild the model; default: config.yaml next to the
+                 checkpoint, else configs/final.yaml. The weights must match it exactly
+                 (strict loading, error otherwise).
+  --name         run name, written in the 'run' column of the CSVs (default: run).
+  --datasets     segmentation test sets among instance, in_house, mbh, physionet
+                 (default: all four; a missing dataset is skipped).
+  --cls          also compute the subtype AUC.
+  --save-nifti   write the predicted masks to $ICH_OUTPUT_DIR/predictions/<name>/<ckpt>/<dataset>/.
+  --no-postproc  raw MBH Dice, without the post-processing of the paper.
+  --out          Dice CSV (default: $ICH_OUTPUT_DIR/dice_table_long.csv).
+
+Paths: test data under $ICH_DATA_ROOT, outputs under $ICH_OUTPUT_DIR (see config.py).
+
+Outputs:
+  - printed: Dice per dataset (mean ± std across its classes) and
+    Overall = mean ± std of INSTANCE, In-house and MBH (PhysioNet printed apart);
+    with --cls, AUC per subtype and mean AUC over IPH, IVH, SAH, SDH.
+  - CSVs, appended to: --out (default dice_table_long.csv), one Dice per volume and
+    class; auc_table_long.csv, one AUC per subtype.
+  EDH is not scored (MBH channel 1 is predicted but ignored, as in the paper).
+
+What it does, per test volume:
+  - same preprocessing as training (RAS, 1 mm, CropForeground, -10/140 HU, pad, normalize);
+  - sliding window 96^3, overlap 0.5, gaussian; Invertd then argmax, so the Dice is
+    computed in the original image space against the raw mask;
+  - MBH: post-processing of postprocess_mbh.py (as in the paper and for every baseline);
+  - PhysioNet: INSTANCE head, masks 0/255 binarized;
+  - Dice per class, NaN when the class is absent from the ground truth; a class score
+    is the mean over the volumes where it is present (support printed as n=).
+  - --cls: classification test cohort (healthy included) + annotated MBH-Seg volumes;
+    volume probability = max over dense 96^3 patches (same as predict.py).
 """
 import argparse
 import os
@@ -61,11 +72,9 @@ OUT_LONG = Path(config.PROJECT_ROOT) / "dice_table_long.csv"
 OUT_AUC = Path(config.PROJECT_ROOT) / "auc_table_long.csv"
 CACHE_ROOT = Path(os.environ.get("ICH_CACHE_DIR", Path(config.PROJECT_ROOT) / "cache")) / "test"
 ROI_SIZE = (96, 96, 96)
-# EDH is left out of every aggregate of the paper (Sec. 4.3); its rows stay in the CSV.
-EXCLUDED_CLASSES = {"EDH"}
 IN_DOMAIN = ("instance", "in_house", "mbh")
 CLS_SHORT = dict(zip(config.CLASS_NAMES, ["any", "EDH", "IPH", "IVH", "SAH", "SDH"]))
-AUC_CLASSES = ("IPH", "IVH", "SAH", "SDH")
+AUC_CLASSES = ("IPH", "IVH", "SAH", "SDH")   # subtypes reported (EDH and 'any' are not)
 
 # The PersistentDataset cache depends only on the dataset and the transforms, not on
 # the checkpoint: it is shared by all evaluations.
@@ -75,7 +84,7 @@ DATASETS = {
     "in_house": dict(task="seg_inhouse", get_data=dataset.get_inhouse_segmentation_data,
                      num_classes=4, class_names=["ICH", "IVH", "PHE"]),
     "mbh":      dict(task="seg_orig", get_data=dataset.get_segmentation_data,
-                     num_classes=6, class_names=["EDH", "IPH", "IVH", "SAH", "SDH"], postproc=True),
+                     num_classes=6, class_names=[None, "IPH", "IVH", "SAH", "SDH"], postproc=True),  # None = EDH, not scored
     "physionet": dict(task="seg_instance", get_data=dataset.get_physionet_segmentation_data,
                       num_classes=2, class_names=["Hematoma"], binarize_label=True),
 }
@@ -138,6 +147,8 @@ def eval_dataset(model, device, ds_key, save_dir=None, postproc=True):
                                     one_hot(target_t, num_classes=num_classes))
 
             for i, name in enumerate(class_names):
+                if name is None:
+                    continue
                 rows.append({"dataset": ds_key, "class": name, "filename": filename,
                              "postproc": postproc, "dice": float(scores[0, i]) * 100})
 
@@ -172,16 +183,16 @@ def eval_classification(model, device):
     labels = torch.stack([d["class_label"] for d in cases]).int()       # (N, 6)
     aucs = MultilabelAUROC(num_labels=config.NUM_CLASSES, average=None)(probs, labels)
     return [{"class": CLS_SHORT[c], "auc": float(a), "n_pos": int(labels[:, i].sum()), "n": len(cases)}
-            for i, (c, a) in enumerate(zip(config.CLASS_NAMES, aucs))]
+            for i, (c, a) in enumerate(zip(config.CLASS_NAMES, aucs)) if CLS_SHORT[c] in AUC_CLASSES]
 
 
 def report_seg(df, datasets):
-    """Paper protocol (Table 2): EDH excluded; dataset score = mean ± std across its classes;
+    """Paper protocol (Table 2): dataset score = mean ± std across its classes;
     Overall = mean ± std across the three in-domain datasets (PhysioNet reported apart)."""
-    print("\n  ----- segmentation, Dice (EDH excluded) -----")
+    print("\n  ----- segmentation, Dice -----")
     scores = {}
     for ds_key in datasets:
-        sub = df[(df.dataset == ds_key) & ~df["class"].isin(EXCLUDED_CLASSES)]
+        sub = df[df.dataset == ds_key]
         if sub.empty:
             continue
         # per-class mean over the volumes where the class is present (NaN ignored),
@@ -199,8 +210,8 @@ def report_seg(df, datasets):
 
 def report_cls(df):
     """Paper protocol (Table 3): mean AUC over IPH, IVH, SAH and SDH, ± std across subtypes."""
-    auc = df.set_index("class")["auc"].loc[list(AUC_CLASSES)]
-    print(f"\n  ----- subtype classification, AUC (EDH excluded, n={df['n'].iloc[0]} cases) -----")
+    auc = df.set_index("class")["auc"]
+    print(f"\n  ----- subtype classification, AUC (n={df['n'].iloc[0]} cases) -----")
     print("  " + " | ".join(f"{c}={v:.4f}" for c, v in auc.items()))
     print(f"  mean AUC  {auc.mean():.4f} ±{auc.std():.4f}")
 
