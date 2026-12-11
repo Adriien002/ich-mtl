@@ -6,7 +6,8 @@ For every input NIfTI volume:
     MBH head labels: 0 background, 1 EDH, 2 IPH, 3 IVH, 4 SAH, 5 SDH.
   - classification (MBH head only): sigmoid probabilities of the 6 classes
     (any, EDH, IPH, IVH, SAH, SDH), max over all 96^3 patches of the volume,
-    written to predictions.csv.
+    written to predictions.csv with the matching logits (logit_<class>). The
+    probabilities often saturate at 1.0: set decision thresholds on the logits.
 
 Usage:
   python predict.py --ckpt path/to/best.ckpt --input scan.nii.gz --output out_dir
@@ -51,13 +52,24 @@ TRANSFORMS = T.Compose([
 @torch.no_grad()
 def sliding_window_cls(volume, model, device, sw_batch=4):
     """volume: [1, 1, H, W, D] -> [NUM_CLASSES] probabilities (max over all patches)."""
+    return torch.sigmoid(sliding_window_cls_logits(volume, model, device, sw_batch))
+
+
+@torch.no_grad()
+def sliding_window_cls_logits(volume, model, device, sw_batch=4):
+    """volume: [1, 1, H, W, D] -> [NUM_CLASSES] logits (max over all patches).
+
+    The sigmoid is monotone, so sigmoid(max logit) = max probability. The probabilities
+    often saturate at 1.0 in float32; the logits keep the ranking of those volumes,
+    which matters to set a decision threshold.
+    """
     step = tuple(max(1, int(r * (1 - OVERLAP))) for r in ROI_SIZE)
-    probs_max = torch.zeros(config.NUM_CLASSES)
+    probs_max = torch.full((config.NUM_CLASSES,), float("-inf"))
     buffer = []
 
     def flush(buf, pmax):
         _, cls_logits = model(torch.cat(buf, dim=0).to(device))
-        return torch.max(pmax, torch.sigmoid(cls_logits).float().cpu().max(dim=0).values)
+        return torch.max(pmax, cls_logits.float().cpu().max(dim=0).values)
 
     for sl in dense_patch_slices(volume.shape[2:], ROI_SIZE, step):
         patch = volume[:, :, sl[0], sl[1], sl[2]]
@@ -119,14 +131,16 @@ def main():
         row = {"volume": f.name}
         if do_cls:
             img = volume.as_tensor() if hasattr(volume, "as_tensor") else volume
-            probs = sliding_window_cls(img, model, device)
+            logits = sliding_window_cls_logits(img, model, device)
+            probs = torch.sigmoid(logits.double())
             row.update({c: float(p) for c, p in zip(CLS_COLUMNS, probs)})
+            row.update({f"logit_{c}": float(l) for c, l in zip(CLS_COLUMNS, logits)})
         rows.append(row)
         print(f"{f.name}: done" + (" | " + " ".join(f"{c}={row[c]:.3f}" for c in CLS_COLUMNS) if do_cls else ""),
               flush=True)
 
     if do_cls:
-        pd.DataFrame(rows).to_csv(args.output / "predictions.csv", index=False, float_format="%.4f")
+        pd.DataFrame(rows).to_csv(args.output / "predictions.csv", index=False, float_format="%.6g")
     print(f"outputs written to {args.output}")
 
 
